@@ -8,7 +8,7 @@ platforms: [linux, macos]
 metadata:
   hermes:
     tags: [hermes, backup, restore, github, secrets, cron]
-    related_skills: [hermes-agent, github-auth, github-repo-management]
+    related_skills: [hermes-agent, github-side, github-repo-management]
 ---
 
 # Agent State Backup
