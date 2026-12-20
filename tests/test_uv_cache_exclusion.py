@@ -8,12 +8,14 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class UvCacheExclusionTests(unittest.TestCase):
-    def test_real_mirror_skips_uv_cache_and_keeps_other_state(self):
+    def test_real_mirror_skips_uv_and_media_caches_but_keeps_other_state(self):
         script = (ROOT / 'scripts/backup.sh').read_text()
         marker = '  python3 - "$SOURCE_DIR" "$BACKUP_DIR" "$EXCLUDES_FILE" "$INCLUDES_FILE" <<\'PY\'\n'
         mirror = script.split(marker, 1)[1].split('\nPY\n', 1)[0]
         excludes = ROOT / 'excludes.txt'
-        self.assertIn('cache/uv/', excludes.read_text().splitlines())
+        exclude_patterns = excludes.read_text().splitlines()
+        self.assertIn('cache/uv/', exclude_patterns)
+        self.assertIn('cache/images/', exclude_patterns)
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             src, dst = root / 'source', root / 'backup'
@@ -38,11 +40,15 @@ class UvCacheExclusionTests(unittest.TestCase):
                 input=mirror, text=True, check=True, capture_output=True,
             )
             self.assertFalse((dst / 'cache/uv').exists())
+            self.assertFalse((dst / 'cache/images').exists())
             for rel, data in samples.items():
                 self.assertEqual((src / rel).read_bytes(), data)
-                if not rel.startswith('cache/uv/'):
+                if rel.startswith(('cache/uv/', 'cache/images/')):
+                    self.assertFalse((dst / rel).exists())
+                else:
                     self.assertEqual((dst / rel).read_bytes(), data)
             self.assertIn('cache/uv/', (dst / 'excluded.txt').read_text())
+            self.assertIn('cache/images/', (dst / 'excluded.txt').read_text())
 
 
 if __name__ == '__main__':

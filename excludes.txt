@@ -7,6 +7,11 @@ google_client_secret.json
 google_token.json
 keys/
 git/
+# Built-in hard exclusion: pruned before traversal; cannot be force-included.
+cache/scratch/
+# Profile-local scratch and Intelephense index data are rebuildable workspace state.
+profiles/*/cache/scratch
+profiles/editorial-admin/home/.config/intelephense/workspace/
 */.agent-state-backup.conf
 */bin/gitleaks
 */bin/trufflehog
