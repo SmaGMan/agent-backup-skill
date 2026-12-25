@@ -279,6 +279,9 @@ def pattern_matches(pattern: str, rel: Path, is_dir: bool) -> bool:
     pat = pattern.strip().lstrip('/')
     if not pat:
         return False
+    # An interior wildcard in an include spans one directory, not an entire subtree.
+    if '/*/' in pat and pattern in include_patterns:
+        return len(rel.parts) == len(pat.split('/')) and rel.match(pat)
     if pat.endswith('/'):
         base = pat.rstrip('/')
         return s == base or s.startswith(base + '/') or any(part == base for part in rel.parts)
@@ -572,6 +575,8 @@ def pattern_matches(pattern: str, relpath: str) -> bool:
     pat = pattern.strip().lstrip('/')
     if not pat:
         return False
+    if '/*/' in pat:
+        return relpath.count('/') == pat.count('/') and Path(relpath).match(pat)
     if pat.endswith('/'):
         base = pat.rstrip('/')
         return relpath == base or relpath.startswith(base + '/')
@@ -719,6 +724,8 @@ def pattern_matches(pattern: str, relpath: str) -> bool:
     pat = pattern.strip().lstrip('/')
     if not pat:
         return False
+    if '/*/' in pat:
+        return relpath.count('/') == pat.count('/') and Path(relpath).match(pat)
     if pat.endswith('/'):
         base = pat.rstrip('/')
         return relpath == base or relpath.startswith(base + '/')
@@ -862,6 +869,8 @@ def matches(pattern, relpath):
     pat = pattern.strip().lstrip('/')
     if not pat:
         return False
+    if '/*/' in pat:
+        return relpath.count('/') == pat.count('/') and Path(relpath).match(pat)
     if pat.endswith('/'):
         base = pat.rstrip('/')
         return relpath == base or relpath.startswith(base + '/')
@@ -968,6 +977,8 @@ def matches(pattern, relpath):
     pat = pattern.strip().lstrip('/')
     if not pat:
         return False
+    if '/*/' in pat:
+        return relpath.count('/') == pat.count('/') and Path(relpath).match(pat)
     if pat.endswith('/'):
         base = pat.rstrip('/')
         return relpath == base or relpath.startswith(base + '/')

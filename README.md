@@ -59,7 +59,9 @@ changing rules while a backup is running.
 
 Ignored entries are recorded under `.gitignore` in `excluded.txt`. Redaction,
 secret-scanner gates, chunking and restore behavior remain unchanged, including
-the existing narrowly approved false-positive exceptions from `includes.txt`.
+the approved path exceptions from `includes.txt`. The root `state.db` and
+`profiles/*/state.db` (one profile directory) are backed up unchanged.
+Scanner findings there, including real secrets, do not block the backup.
 Never add real credentials to `includes.txt`.
 
 ## Quick start

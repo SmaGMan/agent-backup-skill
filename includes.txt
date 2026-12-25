@@ -8,10 +8,11 @@ skills/devops/secure-state-backups/references/hermes-backup-cron-and-token-auth.
 skills/.bundled_manifest
 profiles/budget/skills/.bundled_manifest
 skills/autonomous-ai-agents/hermes-agent/references/cron-fallback-credential-pool-recovery.md
+# Keep main and named profiles intact; all findings in these DBs are accepted.
 state.db
+profiles/*/state.db
 sessions/*
 tirith-threatdb.dat
 state.db-wal
 state.db-shm
 .local/share/tirith/
-profiles/budget/state.db

@@ -109,6 +109,7 @@ Runtime files ignored by `.gitignore`:
 
 Cache paths must not be force-included; if a scanner reports findings under cache directories, keep them excluded rather than adding them to `includes.txt`.
 4. Force-includes paths from `includes.txt` in the skill repository. They override soft `excludes.txt` patterns, backup-time credential-like file removal/redaction, and scanner findings for user-approved false positives, but never built-in hard exclusions such as `cache/scratch/`. Do not add real credentials here.
+   - Keep `state.db` and `profiles/*/state.db` intact, including manifest-mapped chunks. The interior `*` matches one directory. All findings in these databases are accepted, including possible real secrets. This profile rule does not cover nested project databases, WAL/SHM files or session directories.
 5. Removes additional standalone credential files by filename/content heuristics.
 6. Redacts `TELEGRAM_BOT_TOKEN`, `GITHUB_TOKEN`, and `GH_TOKEN` from `.env`, and also redacts common token/key/secret/password environment variables.
 7. Runs `gitleaks`, installing it locally if missing.
