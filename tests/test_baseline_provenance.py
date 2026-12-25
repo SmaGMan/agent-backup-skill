@@ -27,7 +27,7 @@ ENV_NAMES = (
 
 class ProvenanceTests(unittest.TestCase):
     def setUp(self) -> None:
-        tmp = tempfile.TemporaryDirectory(prefix="hermes-provenance-test-", dir="/tmp")
+        tmp = tempfile.TemporaryDirectory(prefix="hermes-provenance-test-")
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         home = self.root / "home"

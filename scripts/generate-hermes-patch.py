@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Generate a patch for local /opt/hermes customizations.
 
-The baseline is the Git revision baked into the Hermes Docker image.  The
+Compare the running Docker installation with the published image. The
 script is intentionally deterministic and LLM-free so backup.sh can run it
 before mirroring /opt/data into the backup repository.
 """
@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import argparse
 import datetime as _dt
+import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -117,7 +119,7 @@ def is_excluded(rel: str, *, is_dir: bool = False) -> bool:
         return True
     # .dockerignore excludes apps/ except apps/shared/, which is a runtime
     # workspace dependency and is copied into the production image.
-    if (rel == "apps" or rel.startswith("apps/")) and not (
+    if ((rel == "apps" and not is_dir) or rel.startswith("apps/")) and not (
         rel == "apps/shared" or rel.startswith("apps/shared/")
     ):
         return True
@@ -521,7 +523,7 @@ def write_manifest(path: Path, info: dict, patch_path: Path, added: List[str], m
         f"baseline_revision: {info['revision']}",
         f"baseline_method: {info.get('method', 'unknown')}",
     ]
-    for key in ("docker_repo", "docker_tag", "index_digest", "manifest_digest", "config_digest", "image_created", "local_version", "local_release_date"):
+    for key in ("revision_method", "docker_repo", "docker_tag", "index_digest", "manifest_digest", "config_digest", "image_created", "image_platform", "image_files", "local_version", "local_release_date"):
         if info.get(key):
             lines.append(f"{key}: {info[key]}")
     lines.extend([
@@ -536,9 +538,24 @@ def write_manifest(path: Path, info: dict, patch_path: Path, added: List[str], m
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def image_changes(source: Path, info: dict):
+    path = Path(__file__).resolve().with_name('image_baseline.py')
+    spec = importlib.util.spec_from_file_location('image_baseline', path)
+    if not spec or not spec.loader:
+        raise RuntimeError('missing image baseline helper')
+    helper = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(helper)
+    filters = [EXCLUDED_DIR_NAMES, EXCLUDED_PREFIXES, EXCLUDED_FILE_NAMES,
+               EXCLUDED_EXACT_PATHS, EXCLUDED_SUFFIXES, EXCLUDED_EXTENSIONS]
+    policy = hashlib.sha256(json.dumps([sorted(f) for f in filters]).encode()).hexdigest()
+    return helper.baseline(source, info, DOCKER_REPO, docker_auth_token, is_excluded, policy)
+
+
 def main(argv: List[str]) -> int:
     parser = argparse.ArgumentParser(description="Generate /opt/hermes customization patch against Docker image baseline")
     parser.add_argument("--source-dir", type=Path, default=DEFAULT_SOURCE_DIR)
+    parser.add_argument('--baseline', choices=('auto', 'image', 'git'), default='auto',
+                        help='auto uses the published image for /opt/hermes, Git for alternate trees')
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
     parser.add_argument("--repo-dir", type=Path, default=DEFAULT_REPO_DIR)
     parser.add_argument("--repo-url", default=DEFAULT_REPO_URL)
@@ -552,11 +569,21 @@ def main(argv: List[str]) -> int:
 
     info = resolve_baseline_revision(source_dir)
     revision = info["revision"].lower()
-    ensure_repo(args.repo_dir.resolve(), args.repo_url, revision)
-    ensure_worktree(args.repo_dir.resolve(), revision)
-
-    added, modified, deleted = classify_changes(args.repo_dir.resolve(), source_dir, revision)
-    patch_path, manifest_path, suffix = choose_output_paths(args.output_dir.resolve(), revision)
+    use_image = args.baseline == 'image' or (args.baseline == 'auto' and source_dir == Path('/opt/hermes').resolve())
+    if use_image:
+        added, modified, deleted, patch_data = image_changes(source_dir, info)
+        suffix = revision[:12] + '-' + info['manifest_digest'][7:19]
+        output = args.output_dir.resolve()
+        output.mkdir(parents=True, exist_ok=True)
+        patch_path = output / f'hermes-local-customizations-vs-{suffix}.patch'
+        manifest_path = patch_path.with_suffix('.manifest.txt')
+    else:
+        repo = args.repo_dir.resolve()
+        ensure_repo(repo, args.repo_url, revision)
+        ensure_worktree(repo, revision)
+        added, modified, deleted = classify_changes(repo, source_dir, revision)
+        patch_data = build_patch(repo, source_dir, revision, added, modified, deleted).encode() if added or modified or deleted else b''
+        patch_path, manifest_path, suffix = choose_output_paths(args.output_dir.resolve(), revision)
     no_changes = not (added or modified or deleted)
 
     if no_changes:
@@ -568,12 +595,14 @@ def main(argv: List[str]) -> int:
             encoding="utf-8",
         )
     else:
-        patch_path.write_text(build_patch(args.repo_dir.resolve(), source_dir, revision, added, modified, deleted), encoding="utf-8")
+        patch_path.write_bytes(patch_data)
     write_manifest(manifest_path, info, patch_path, added, modified, deleted, no_changes=no_changes)
 
     status_summary = {
         "status": "no changes" if no_changes else "patch generated",
         "baseline_revision": revision,
+        "baseline_method": info['method'],
+        "manifest_digest": info.get('manifest_digest'),
         "patch_path": str(patch_path),
         "patch_file": patch_path.name,
         "manifest_path": str(manifest_path),
