@@ -17,6 +17,8 @@ Known explicit excludes are stored in the skill repo's `excludes.txt` file, not 
 - local runtime files for this skill
 - `cache/uv/` — rebuildable uv package downloads under `/opt/data/cache/uv/`; other cache directories and application state are unaffected
 
+For `/opt/hermes`, `scripts/generate-hermes-patch.py` compares against the matching published Docker image, not a Git checkout. The first run downloads and verifies layers, then the cached file hashes and original bytes allow offline patch creation. See [image selection, cache and patch-only checks](SKILL.md#image-patch-baseline). Apply an image-based patch to a copy of that image's tree, not the upstream Git revision.
+
 Exclude rules affect future snapshots only: they do not delete the live cache or erase older backup history. The `/opt/hermes` customization-patch generator separately excludes its entire root `tools/` and `uv-cache/` trees; this does not exclude `/opt/data/tools/` from state backups.
 
 Do not add broad state directories such as `sessions/` to `excludes.txt` unless the user explicitly asks to stop backing them up.
