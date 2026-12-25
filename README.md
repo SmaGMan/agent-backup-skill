@@ -13,6 +13,7 @@ Known explicit excludes are stored in the skill repo's `excludes.txt` file, not 
 - `google_token.json`
 - `keys/`
 - `/opt/data/git/` — all local git repositories, including this public skill repo and the private backup repo
+- `/opt/data/cache/scratch/` — volatile temporary workspaces; pruned before traversal/copy and not force-includable
 - local runtime files for this skill
 - `cache/uv/` — rebuildable uv package downloads under `/opt/data/cache/uv/`; other cache directories and application state are unaffected
 
@@ -21,6 +22,43 @@ Exclude rules affect future snapshots only: they do not delete the live cache or
 Do not add broad state directories such as `sessions/` to `excludes.txt` unless the user explicitly asks to stop backing them up.
 
 The script also removes standalone key/token/secret files and redacts `TELEGRAM_BOT_TOKEN`, `GITHUB_TOKEN`, `GH_TOKEN`, and other common secret variables in text config files.
+
+## Pre-copy filtering
+
+The mirror applies `.gitignore` files **before copying payloads**, using native
+`git check-ignore --no-index` semantics, including nested rules, anchored patterns,
+negation, escapes and `**`. The source need not be a Git repository. This is a
+backup policy, not `git status`: **tracked source files are also omitted when a
+`.gitignore` rule matches**. Source `.git/info/exclude`, global ignore files and
+inherited Git configuration/environment are deliberately not consulted.
+
+Priority remains: hard `.git`/bytecode/`cache/scratch/` exclusions, then `includes.txt` overrides,
+then custom `excludes.txt` rules, then `.gitignore`. Includes override both kinds
+of soft exclusions; `cache/scratch/` is a hard exclusion and cannot be force-included.
+An explicitly included descendant keeps its parent traversal
+open even if the parent is ignored; unrelated ignored siblings remain excluded.
+The existing custom-pattern syntax is unchanged (it is not Git's syntax).
+
+`cache/scratch/` is pruned before entering that subtree: its files and nested
+`.gitignore` rules are not enumerated, checked or copied. Custom-excluded directory trees are pruned before ignore checks. Native matching
+uses two Git subprocesses per mirror (temporary repository initialization and one
+persistent NUL-delimited checker), not a subprocess per path. The temporary Git
+metadata never modifies the source repository. Per-pattern `Path.is_dir()` calls
+have been removed; file-type checks no longer multiply by the number of rules.
+
+The complete selection/ignore preflight finishes before the previous destination
+contents are removed. Git failures/warnings and unreadable or non-regular
+`.gitignore` files abort the mirror; symlinked rule files are rejected rather than
+followed outside the source. Directory symlinks are not traversed (existing copy
+behavior is unchanged). Pruned subtrees do not require reading their ignore files.
+The selected path list uses memory proportional to eligible files. As before,
+this is a live-tree backup rather than an atomic filesystem snapshot; avoid
+changing rules while a backup is running.
+
+Ignored entries are recorded under `.gitignore` in `excluded.txt`. Redaction,
+secret-scanner gates, chunking and restore behavior remain unchanged, including
+the existing narrowly approved false-positive exceptions from `includes.txt`.
+Never add real credentials to `includes.txt`.
 
 ## Quick start
 
