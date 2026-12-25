@@ -1,5 +1,6 @@
 # Local runtime config/state - never publish
 .agent-state-backup.conf
+.reviewed-sqlite.json
 bin/
 *.log
 *.tmp

@@ -245,7 +245,8 @@ mirror_source() {
   ensure_excludes_file
   ensure_includes_file
   python3 - "$SOURCE_DIR" "$BACKUP_DIR" "$EXCLUDES_FILE" "$INCLUDES_FILE" <<'PY'
-import fnmatch, hashlib, json, os, shutil, sys, stat
+import fnmatch, hashlib, json, os, shutil, sys, stat, subprocess, tempfile, select
+from contextlib import contextmanager
 from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -255,15 +256,6 @@ excludes_file = Path(sys.argv[3])
 includes_file = Path(sys.argv[4])
 if src == dst or not str(dst).startswith(str(src) + os.sep):
     pass
-# Clean destination except .git
-for child in list(dst.iterdir()):
-    if child.name == '.git':
-        continue
-    if child.is_dir() and not child.is_symlink():
-        shutil.rmtree(child)
-    else:
-        child.unlink(missing_ok=True)
-
 skip_parts = {'.git', '__pycache__'}
 skip_suffixes = {'.pyc', '.pyo'}
 patterns = []
@@ -294,9 +286,10 @@ def pattern_matches(pattern: str, rel: Path, is_dir: bool) -> bool:
         return name == pat or fnmatch.fnmatch(name, pat)
     return s == pat or s.startswith(pat.rstrip('/') + '/') or fnmatch.fnmatch(s, pat)
 
-def record_excluded(pattern: str, rel: Path) -> None:
-    excluded_counts[pattern] += 1
-    samples = excluded_samples[pattern]
+def record_excluded(pattern: str, rel: Path, source='excludes.txt') -> None:
+    key = (source, pattern)
+    excluded_counts[key] += 1
+    samples = excluded_samples[key]
     if len(samples) < 3:
         samples.append(rel.as_posix())
 
@@ -305,10 +298,14 @@ def skip_reason(p: Path):
     parts = rel.parts
     if not parts:
         return None
+    # Volatile scratch data is outside the backup set. Check before includes,
+    # .gitignore and file probes so os.walk prunes this subtree immediately.
+    if len(parts) >= 2 and parts[:2] == ('cache', 'scratch'):
+        return ('hard', 'cache/scratch/')
     # .git internals and bytecode are always skipped; includes are for backup false positives, not VCS/cache internals.
     if any(part in skip_parts for part in parts) or p.suffix in skip_suffixes:
         return ('hard', None)
-    if any(pattern_matches(pattern, rel, p.is_dir()) for pattern in include_patterns):
+    if any(pattern_matches(pattern, rel, False) for pattern in include_patterns):
         return None
     if p.is_dir():
         s = rel.as_posix().rstrip('/')
@@ -318,47 +315,160 @@ def skip_reason(p: Path):
             if pat and (pat == s or pat.startswith(s + '/')):
                 return None
     for pattern in patterns:
-        if pattern_matches(pattern, rel, p.is_dir()):
+        if pattern_matches(pattern, rel, False):
             return ('exclude', pattern)
     return None
 
-def should_skip(p: Path) -> bool:
+
+def force_included(p: Path, is_dir: bool) -> bool:
+    rel = p.relative_to(src)
+    if any(pattern_matches(pattern, rel, False) for pattern in include_patterns):
+        return True
+    s = rel.as_posix()
+    return is_dir and any(pattern.strip().lstrip('/').rstrip('/').startswith(s + '/')
+                          for pattern in include_patterns)
+
+
+@contextmanager
+def gitignore_checker():
+    # Isolated native Git: neither the source index/info/exclude nor machine
+    # config/global excludes can influence this pre-copy policy.
+    with tempfile.TemporaryDirectory(prefix='backup-ignore-') as td:
+        env = {'PATH': os.environ.get('PATH', os.defpath), 'HOME': td,
+               'XDG_CONFIG_HOME': td, 'LC_ALL': 'C', 'GIT_CONFIG_NOSYSTEM': '1',
+               'GIT_CONFIG_SYSTEM': os.devnull, 'GIT_CONFIG_GLOBAL': os.devnull,
+               'GIT_FLUSH': '1'}
+        repo = Path(td) / 'repo'
+        subprocess.run(['git', 'init', '--quiet', '--template=', str(repo)],
+                       env=env, check=True, capture_output=True, timeout=30)
+        with tempfile.TemporaryFile() as errors:
+            proc = subprocess.Popen(
+                ['git', '--git-dir=' + str(repo / '.git'), '--work-tree=' + str(src),
+                 '-c', 'core.excludesFile=' + os.devnull, 'check-ignore',
+                 '--no-index', '-z', '-v', '--non-matching', '--stdin'],
+                cwd=src, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=errors, bufsize=0)
+            pending = bytearray()
+
+            def check(p):
+                query = os.fsencode(p.relative_to(src).as_posix())
+                proc.stdin.write(query + b'\0')
+                fields = []
+                while len(fields) < 4:
+                    while b'\0' not in pending:
+                        if not select.select([proc.stdout], [], [], 30)[0]:
+                            raise RuntimeError('git check-ignore timed out')
+                        block = os.read(proc.stdout.fileno(), 65536)
+                        if not block:
+                            raise RuntimeError('git check-ignore terminated unexpectedly')
+                        pending.extend(block)
+                    field, _, rest = pending.partition(b'\0')
+                    pending[:] = rest
+                    fields.append(bytes(field))
+                origin, line, pattern, returned = fields
+                if returned != query:
+                    raise RuntimeError('git check-ignore returned an unexpected path')
+                return bool(pattern and not pattern.startswith(b'!'))
+
+            try:
+                yield check
+                proc.stdin.close()
+                if proc.wait(timeout=30) not in (0, 1):
+                    raise RuntimeError('git check-ignore failed')
+                errors.seek(0)
+                diagnostic = errors.read()
+                if diagnostic:
+                    raise RuntimeError('git check-ignore: ' + os.fsdecode(diagnostic))
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait()
+                proc.stdin.close()
+                proc.stdout.close()
+
+
+def should_skip(p: Path, check_ignore, is_dir=False) -> bool:
     reason = skip_reason(p)
     if reason and reason[0] == 'exclude':
         record_excluded(reason[1], p.relative_to(src))
-    return bool(reason)
+    elif reason and reason[0] == 'hard' and reason[1]:
+        record_excluded(reason[1], p.relative_to(src), source='hard exclusions')
+    if reason:
+        return True
+    if not force_included(p, is_dir) and check_ignore(p):
+        record_excluded('native ignore rules', p.relative_to(src), source='.gitignore')
+        return True
+    return False
 
-for root, dirs, files in os.walk(src):
-    rootp = Path(root)
-    dirs[:] = [d for d in dirs if not should_skip(rootp / d)]
-    for fn in files:
-        sp = rootp / fn
-        if should_skip(sp):
-            continue
-        rel = sp.relative_to(src)
-        dp = dst / rel
-        dp.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            if sp.is_symlink():
-                target = os.readlink(sp)
-                if dp.exists() or dp.is_symlink():
-                    dp.unlink()
-                os.symlink(target, dp)
-            else:
-                mode = sp.stat(follow_symlinks=False).st_mode
-                if not stat.S_ISREG(mode):
-                    # Runtime sockets/FIFOs/devices (for example Telegram bridge
-                    # daemon.sock files) cannot be copied as regular files and
-                    # should not be restored from a Git backup.
-                    record_excluded('non-regular runtime file', rel)
-                    continue
-                shutil.copy2(sp, dp)
-        except (FileNotFoundError, OSError):
-            # Live state can change while cron is copying (rotated logs,
-            # transient sockets, SQLite sidecars, etc.). Treat vanished or
-            # uncopiable runtime files as skipped instead of failing the backup.
-            record_excluded('transient/uncopiable runtime file', rel)
-            continue
+def verify_ignore_file(directory):
+    rule = directory / '.gitignore'
+    try:
+        mode = rule.lstat().st_mode
+    except FileNotFoundError:
+        return
+    # Never follow a rule-file symlink outside the source. A Git warning about
+    # skipped/unreadable rules is not permission to copy unfiltered data.
+    if not stat.S_ISREG(mode) or not mode & 0o444:
+        raise RuntimeError('Unsafe or unreadable .gitignore: ' + str(rule))
+    fd = os.open(rule, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise RuntimeError('Non-regular .gitignore: ' + str(rule))
+        while stream.read(65536):
+            pass
+
+
+def walk_error(error):
+    raise error
+
+
+with gitignore_checker() as check_ignore:
+    selected = []
+    for root, dirs, files in os.walk(src, onerror=walk_error):
+        rootp = Path(root)
+        verify_ignore_file(rootp)
+        # The destination may live inside SOURCE_DIR; never select the old
+        # mirror during the preflight, even if custom excludes were removed.
+        dirs[:] = [d for d in dirs if rootp / d != dst
+                   and not should_skip(rootp / d, check_ignore, True)]
+        selected.extend(rootp / fn for fn in files
+                        if not should_skip(rootp / fn, check_ignore))
+
+# Only replace the previous mirror after the entire ignore preflight succeeds.
+# Clean destination except .git.
+for child in list(dst.iterdir()):
+    if child.name == '.git':
+        continue
+    if child.is_dir() and not child.is_symlink():
+        shutil.rmtree(child)
+    else:
+        child.unlink(missing_ok=True)
+
+for sp in selected:
+    rel = sp.relative_to(src)
+    dp = dst / rel
+    dp.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        if sp.is_symlink():
+            target = os.readlink(sp)
+            if dp.exists() or dp.is_symlink():
+                dp.unlink()
+            os.symlink(target, dp)
+        else:
+            mode = sp.stat(follow_symlinks=False).st_mode
+            if not stat.S_ISREG(mode):
+                # Runtime sockets/FIFOs/devices (for example Telegram bridge
+                # daemon.sock files) cannot be copied as regular files and
+                # should not be restored from a Git backup.
+                record_excluded('non-regular runtime file', rel)
+                continue
+            shutil.copy2(sp, dp)
+    except (FileNotFoundError, OSError):
+        # Live state can change while cron is copying (rotated logs,
+        # transient sockets, SQLite sidecars, etc.). Treat vanished or
+        # uncopiable runtime files as skipped instead of failing the backup.
+        record_excluded('transient/uncopiable runtime file', rel)
+        continue
 # Defense-in-depth: cache directories are rebuildable and often contain
 # third-party test fixtures that look like real secrets. Remove them even if
 # future pattern changes accidentally let them through during the copy walk.
@@ -424,10 +534,11 @@ elif large_root.exists():
 if excluded_counts:
     with (dst/'excluded.txt').open('a', encoding='utf-8') as f:
         ts = datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')
-        f.write(f"\n## {ts} explicit excludes from excludes.txt\n")
-        for pattern in sorted(excluded_counts):
-            samples = ', '.join(excluded_samples[pattern])
-            f.write(f"- excluded by excludes.txt: {pattern} (matched entries: {excluded_counts[pattern]}; samples: {samples})\n")
+        f.write(f"\n## {ts} pre-copy exclusions\n")
+        for key in sorted(excluded_counts):
+            source, pattern = key
+            samples = ', '.join(excluded_samples[key])
+            f.write(f"- excluded by {source}: {pattern} (matched entries: {excluded_counts[key]}; samples: {samples})\n")
 PY
 }
 sanitation_pass() {
@@ -782,8 +893,11 @@ for finding in findings:
 print(count)
 PY
 }
+review_sqlite_report() {
+  python3 -IB "$SCRIPT_DIR/review_sqlite.py" "$BACKUP_DIR" "$SKILL_DIR/.reviewed-sqlite.json" "$1"
+}
 run_gitleaks_clean() {
-  local gitleaks report status findings_count
+  local gitleaks report status findings_count reviewed
   gitleaks="$(ensure_gitleaks)"
   report="$(mktemp)"
   trap 'rm -f "$report"' RETURN
@@ -796,8 +910,10 @@ run_gitleaks_clean() {
     trap - RETURN
     return 0
   fi
+  [ "$status" -eq 1 ] || fail "gitleaks scan failed (exit $status)"
+  reviewed="$(review_sqlite_report "$report")" || fail "initial scanner report or SQLite context not verified"
   findings_count="$(gitleaks_unincluded_count "$report" "$BACKUP_DIR")"
-  if [ "$findings_count" -eq 0 ]; then
+  if [ "$findings_count" -eq 0 ] && [ "$reviewed" -eq 0 ]; then
     rm -f /tmp/agent_state_backup_gitleaks.out "$report"
     trap - RETURN
     return 0
@@ -808,7 +924,14 @@ run_gitleaks_clean() {
   trap - RETURN
   local final_report final_count
   final_report="$(mktemp)"
-  "$gitleaks" detect --source "$BACKUP_DIR" --no-git --report-format json --report-path "$final_report" >/tmp/agent_state_backup_gitleaks_final.out 2>&1 || true
+  status=0
+  "$gitleaks" detect --source "$BACKUP_DIR" --no-git --report-format json --report-path "$final_report" >/tmp/agent_state_backup_gitleaks_final.out 2>&1 || status=$?
+  [ "$status" -le 1 ] || fail "final gitleaks scan failed (exit $status)"
+  local final_reviewed=0
+  if [ "$status" -eq 1 ]; then
+    final_reviewed="$(review_sqlite_report "$final_report")" || fail "final scanner report or SQLite context not verified"
+  fi
+  [ "$reviewed" -eq "$final_reviewed" ] || fail "reviewed SQLite findings changed on rescan"
   final_count="$(gitleaks_unincluded_count "$final_report" "$BACKUP_DIR")"
   rm -f "$final_report" /tmp/agent_state_backup_gitleaks_final.out
   [ "$final_count" -eq 0 ] || fail "gitleaks still reports non-included secrets after redaction"
